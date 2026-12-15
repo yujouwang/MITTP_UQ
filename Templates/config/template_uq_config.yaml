@@ -32,11 +32,12 @@ rf:
   model_error_on: True
   disc_error_on: True
   # The covariance is always Paciorek-Schervish (a valid covariance for any L field).
-  # domain_norm: True (default) sizes L by the domain and shapes it by the ILS:
+  # domain_norm sizes L by the domain and shapes it by the ILS (on by default):
   #   L = k_l0 * (l_dom / n_dom) * ILS / ILS_peak, capped at the domain extent,
   #   ILS_peak = p99 of the base ILS, l_dom = extent of the points with ILS >= eta * ILS_peak.
-  #   False keeps L = k_l0 * ILS (in m). A dict overrides the defaults:
-  # domain_norm:
-  #   eta: 0.05
-  #   n_dom: 5
+  # The values below are the defaults (same as domain_norm: True).
+  # domain_norm: False keeps L = k_l0 * ILS (in m).
+  domain_norm:
+    eta: 0.05                 # threshold, as a fraction of ILS_peak, for the region that sets l_dom
+    n_dom: 5                  # L = k_l0 * l_dom / n_dom where ILS = ILS_peak
 
