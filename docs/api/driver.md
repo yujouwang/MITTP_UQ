@@ -237,6 +237,14 @@ rf: # control the random field
   save_every_rf: False
   model_error_on: True
   disc_error_on: True
+  # The covariance is always Paciorek-Schervish (a valid covariance for any L field).
+  # domain_norm: True (default) sizes L by the domain and shapes it by the ILS:
+  #   L = k_l0 * (l_dom / n_dom) * ILS / ILS_peak, capped at the domain extent,
+  #   ILS_peak = p99 of the base ILS, l_dom = extent of the points with ILS >= eta * ILS_peak.
+  #   False keeps L = k_l0 * ILS (in m). A dict overrides the defaults:
+  # domain_norm:
+  #   eta: 0.05
+  #   n_dom: 5
 
 
 ```

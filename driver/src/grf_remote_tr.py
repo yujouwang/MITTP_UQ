@@ -80,7 +80,7 @@ def find_coordinate_columns(df):
 
 
 class MultiplierBepu:
-    def __init__(self, target_quantity, k_l0, s_2, ils_filepath, de_filepath, bepu_input_dict, save_to, model_error_on, disc_error_on):
+    def __init__(self, target_quantity, k_l0, s_2, ils_filepath, de_filepath, bepu_input_dict, save_to, model_error_on, disc_error_on, domain_norm=True):
         self.k_l0 = k_l0
         self.s_2 = s_2
         self.ils_filepath = Path(ils_filepath)
@@ -106,6 +106,59 @@ class MultiplierBepu:
         self.ils_base, self.coord, self.coord_columns = self.init_ils()
         self.model_error_on = model_error_on
         self.disc_error_on = disc_error_on
+        # domain_norm: True (default) or a dict {eta, n_dom} sizes the length
+        # scale by the domain and shapes it by the ILS; False keeps
+        # L = k_l0 * ILS. See init_domain_norm() and get_length_scale().
+        if domain_norm is True:
+            domain_norm = {}
+        elif not domain_norm:
+            domain_norm = None
+        self.domain_norm = domain_norm
+        if self.domain_norm is not None:
+            self.init_domain_norm()
+
+    # Defaults of the domain normalization: points with ILS >= DOM_ETA *
+    # ILS_peak set the meaningful domain size l_dom, and L = k_l0 * l_dom /
+    # DOM_N where ILS = ILS_peak. DOM_N = 5 puts k_l0 = 1.22 near the old
+    # L = 1.22 * ILS on BFS, airfoil and Supercavna (geometric mean).
+    DOM_ETA = 0.05
+    DOM_N = 5.0
+
+    def init_domain_norm(self):
+        """Reference scales of the domain normalization, from the base ILS.
+
+            l_max    = longest extent of the RF points (the length-scale cap)
+            ILS_peak = 99th percentile of the ILS over the points with ILS <= l_max
+            T        = { i : ILS_i >= eta * ILS_peak }   (where the turbulence is)
+            l_dom    = longest bounding-box extent of T
+
+        ILS above l_max is not turbulent (e.g. solids sampled by the ILS
+        table) and is left out of ILS_peak. l_dom ignores low-ILS padding of
+        the domain and does not depend on the RF point density. Taken from
+        ils_base, never from the per-sample total ILS, so the
+        discretization-error part of the ILS still changes the length scale.
+        """
+        norm = self.domain_norm
+        self.dom_eta = float(norm.get('eta', self.DOM_ETA))
+        self.dom_n = float(norm.get('n_dom', self.DOM_N))
+        assert self.dom_eta > 0 and self.dom_n > 0, f'domain_norm: eta and n_dom must be positive, got {norm}'
+
+        self.l_max = float(np.ptp(self.coord, axis=0).max())
+        bounded = self.ils_base <= self.l_max
+        assert np.any(bounded & (self.ils_base > 0)), (
+            f'No positive ILS at or below the domain extent {self.l_max:.3e} m in {self.ils_filepath} '
+            f'(max ILS {np.max(self.ils_base):.3e}); an ILS table exported right after clearing '
+            f'the solution history reads 0 everywhere')
+        self.ils_peak = float(np.percentile(self.ils_base[bounded], 99))
+        assert self.ils_peak > 0, f'ILS_peak must be positive, got {self.ils_peak} ({self.ils_filepath})'
+        T = bounded & (self.ils_base >= self.dom_eta * self.ils_peak)
+        self.l_dom = float(np.ptp(self.coord[T], axis=0).max())
+        assert self.l_dom > 0, f'l_dom is 0: fewer than 2 distinct points with ILS >= {self.dom_eta} * ILS_peak'
+        logger.info(f'Domain normalization: ILS_peak={self.ils_peak:.4e} m, l_dom={self.l_dom:.4e} m '
+                    f'({np.count_nonzero(T)}/{len(T)} points with ILS >= {self.dom_eta:g} ILS_peak, '
+                    f'{np.count_nonzero(~bounded)} above l_max), l_max={self.l_max:.4e} m, '
+                    f'n_dom={self.dom_n:g}; L = {self.k_l0 * self.l_dom / self.dom_n:.4e} m at ILS_peak')
+        return
 
     def init_ils(self) :
         # Read data
@@ -199,43 +252,77 @@ class MultiplierBepu:
     # independent of s_2 / k_l0, which scale diagonal and off-diagonal alike.
     BESSEL_CUTOFF = 40.0
 
-    def get_cov_matrix(self):
-        """Matern nu=1 covariance with a pointwise-varying length scale.
+    def get_length_scale(self, ils):
+        """Pointwise length scale L_i entering the covariance (u = 2 sqrt(2) r / L).
 
-        Agrees with get_cov_matrix_v0() to ~6e-16 absolute (eigenvalues to
-        ~3e-14), but evaluates the Bessel function only where it is not
-        numerically zero. On this case's data the correlation length is far
-        below the point spacing, so ~0.1% of the n x n entries survive the
-        cutoff and the build is ~8-11x faster than the dense kn(1, .) form.
+        With domain_norm off, L_i = k_l0 * ILS_i, as in v0. With domain_norm
+        (default) the domain sets the size of L and the ILS its shape:
+
+            L_i = k_l0 * (l_dom / n_dom) * ILS_i / ILS_peak,   capped at l_max
+
+        so L = k_l0 * l_dom / n_dom where ILS = ILS_peak, however small the
+        ILS is against the domain. Past l_max the field is fully correlated
+        anyway, and the Paciorek prefactor would otherwise decorrelate regions
+        whose L differ by decades.
+        """
+        if self.domain_norm is None:
+            return self.k_l0 * ils
+
+        L = self.k_l0 * (self.l_dom / self.dom_n) * ils / self.ils_peak
+        n_capped = int(np.count_nonzero(L > self.l_max))
+        L = np.minimum(L, self.l_max)
+        q = np.percentile(L, [0, 50, 100])
+        logger.info(f'Length scale L (m): min {q[0]:.3e}, median {q[1]:.3e}, max {q[2]:.3e}; '
+                    f'capped at l_max at {n_capped}/{len(L)} points')
+        return L
+
+    def get_cov_matrix(self):
+        """Matern nu=1 covariance with a pointwise-varying length scale,
+        in the Paciorek-Schervish form (d = 3):
+
+            L_ij^2 = (L_i^2 + L_j^2) / 2
+            C_ij   = (L_i L_j / L_ij^2)^(3/2) * s_2/g * u K1(u),  u = 2 sqrt(2) r / L_ij
+
+        Averaging L_i and L_j arithmetically, as get_cov_matrix_v0() does, is
+        not a valid covariance when L varies in space: with a sharp drop in
+        ILS the matrix has negative eigenvalues, which get_kle() then clips.
+        This form is positive semi-definite for any L field and equals v0
+        when L is uniform. The Bessel function is evaluated only where it is
+        not numerically zero (u < BESSEL_CUTOFF).
         """
         logger.debug('Covariance matrix not found. Running process_cov_matrix')
         ils = self.ils_me + self.ils_de + self.ils_ie
         coord = self.coord
+        L = self.get_length_scale(ils)
 
         r = distance_matrix(coord, coord, p=2)
-        ils_mean = np.add.outer(ils, ils)
-        ils_mean /= 2
-
-        # avoid division by zero:
-        np.maximum(ils_mean, 1E-9, out=ils_mean)
+        # avoid division by zero: same floor as v0, 1E-9 on the averaged ILS
+        L_floor = self.k_l0 * 1E-9
+        L_ij = np.add.outer(L**2, L**2)
+        L_ij /= 2
+        np.maximum(L_ij, L_floor**2, out=L_ij)
+        pre = np.multiply.outer(L, L)
+        pre /= L_ij
+        pre **= 1.5
+        np.sqrt(L_ij, out=L_ij)
 
         g = scipy.special.gamma(1)
 
         # The Bessel argument u = sqrt(2) * r_l0 equals the prefactor, so
         # C = s_2/g * u * K1(u). Built in place to avoid n x n temporaries.
-        ils_mean *= self.k_l0
         u = r
-        u /= ils_mean
+        u /= L_ij
         u *= 2               # u is now r_l0
         u *= np.sqrt(2)      # u is now sqrt(2) * r_l0
-        del ils_mean
+        del L_ij
 
         C = np.zeros_like(u)
         near = u < self.BESSEL_CUTOFF
         # k1(0) is inf and inf * 0 is nan on the diagonal; overwritten by
         # fill_diagonal below, exactly as in v0.
         with np.errstate(invalid='ignore'):
-            C[near] = (self.s_2 / g) * scipy.special.k1(u[near]) * u[near]
+            C[near] = (self.s_2 / g) * scipy.special.k1(u[near]) * u[near] * pre[near]
+        del pre
 
         c = self.s_2 / g* np.sqrt(2)
         np.fill_diagonal(C, c)
@@ -477,6 +564,7 @@ if __name__ == "__main__":
         bepu_input_dict=bepu_input_dict, 
         model_error_on = var_config['model_error_on'],
         disc_error_on = var_config['disc_error_on'],
+        domain_norm = var_config.get('domain_norm', True),
         save_to='.')
 
     # m.get_cov_matrix()
