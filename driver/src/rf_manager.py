@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 # ========================================================
 
 class RfManagerBepuRemote:
-    def __init__(self, root, de_folderpath, ils_filepath, target_quantity, k_l0, s_2, n_trunc, n_modes, save_every_rf, model_error_on, disc_error_on, grf_script='grf_remote.py', ils_norm=None, cov_form='mean'):
+    def __init__(self, root, de_folderpath, ils_filepath, target_quantity, k_l0, s_2, n_trunc, n_modes, save_every_rf, model_error_on, disc_error_on, grf_script='grf_remote.py', ils_norm=None, cov_form='paciorek'):
         self.root = Path(root)
         # Script copied into each case as grf.py: grf_remote.py, or
         # grf_remote_tr.py to track KL modes across transient windows

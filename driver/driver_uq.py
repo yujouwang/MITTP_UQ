@@ -29,6 +29,12 @@ if __name__ == "__main__":
     CONFIG_PATH = sys.argv[1]
 
     config = read_config_from_yaml(CONFIG_PATH)
+    stage = config.get("execution", {}).get("stop_after", "simulation")
+    if stage != "simulation":
+        from src.partial import run_partial
+        run_partial(config, CONFIG_PATH, stage)
+        sys.exit(0)
+
     SAMPLE_LIST = parse_sample_list(config['rf']['sample_list'])
     path_config = {
         'root':config['path']['root'],
@@ -67,7 +73,7 @@ if __name__ == "__main__":
         disc_error_on = config['rf']['disc_error_on'],
         grf_script = config['rf'].get('grf_script', 'grf_remote.py'),
         ils_norm = config['rf'].get('ils_norm'),
-        cov_form = config['rf'].get('cov_form', 'mean')
+        cov_form = config['rf'].get('cov_form', 'paciorek')
     )
     uq = UqDriver(
         path_config = path_config,

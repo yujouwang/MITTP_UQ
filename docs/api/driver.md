@@ -3,6 +3,45 @@
 The driver module orchestrates end-to-end UQ runs: setting up sample folders, preparing simulation files, generating random fields, and submitting jobs.
 
 
+## Execution stages
+
+Set `execution.stop_after` in the standalone YAML. Omitting it keeps the full simulation workflow.
+
+| Value | Inputs | Result under `path.root` |
+|---|---|---|
+| `eigendecomposition` | ILS table and covariance settings | One decomposition, no samples |
+| `random_field` | Also `path.bepu_input_path`, `rf.sample_list` and `rf.n_trunc` | Decomposition and `rf.csv` per sample ID |
+| `simulation` | Full configuration below | Existing simulation workflow |
+
+Partial stages run locally with the steady `grf_remote.py` implementation.
+Use a new or empty output directory. No Java macro, solver or job settings are needed.
+
+### Standalone decomposition example
+
+```yaml
+execution:
+  stop_after: eigendecomposition
+path:
+  root: ./decomposition
+  ils_filepath: ./ils.csv
+rf:
+  target_quantity: Integral length scale
+  model_error_on: true
+  disc_error_on: false
+  k_l0: 1.22
+  s_2: 1.24
+  cov_form: paciorek
+  ils_norm: {ils_ref: median, l_min_factor: 0}
+  n_modes: 50
+```
+
+- Run `python driver/driver_uq.py config.yaml` from the framework root. Relative paths use the working directory.
+- With discretization error enabled, supply `path.de_folderpath` containing `U.csv`. For decomposition, specify a fixed `execution.devar`. Random fields use each sample's `DEVAR`.
+- `cov_matrix.csv` stores the matrix. Columns of `V.csv` follow descending eigenvalues. Rows follow the ILS coordinates sorted by x, y, z.
+- `D_raw.csv` retains signed eigenvalues for reconstruction and validity checks. `D.csv` clips negative values to zero for sampling.
+- Steady runs write one `modes.csv` with coordinates and columns `mode_0`, `mode_1`, … in descending eigenvalue order. Column `mode_0` is the leading eigenvector.
+- Decomposition exports up to `rf.n_modes` columns (default 20). Steady field and simulation runs export up to 20. `V.csv` retains all eigenvectors.
+
 ## Workflow 
 The UQ script will need following files:
 
@@ -237,10 +276,10 @@ rf: # control the random field
   save_every_rf: False
   model_error_on: True
   disc_error_on: True
-  # Optional - omit both to keep the original behaviour (L = k_l0 * ILS, in m)
-  # cov_form: paciorek        # 'mean' (default) or 'paciorek' (always a valid covariance)
-  # ils_norm:                 # with this, k_l0 is a length (m): L = k_l0 * ILS / ils_ref
-  #   ils_ref: median         # 'median' (default), 'mean', or a number (m); from the base ILS
+  cov_form: paciorek          # the only form in this framework
+  # Optional ils_norm - omit it for L = k_l0 * ILS (m)
+  # ils_norm:                 # with this, k_l0 counts point spacings: L = k_l0 * h_ref * ILS / ils_ref, capped at the domain extent
+  #   ils_ref: median         # 'median' (default) or 'mean' of the turbulent base ILS (<= domain extent, > 1% of p99), or a number (m)
   #   l_min_factor: 3         # floor L at this many nearest-neighbour spacings; 0 = off
 
 
