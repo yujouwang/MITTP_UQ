@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 import scipy
 from scipy import special
-from scipy.spatial import distance_matrix, cKDTree
+from scipy.spatial import distance_matrix
 
 import logging
 logger = logging.getLogger(__name__)
@@ -53,7 +53,8 @@ def _extract_unit(column):
     return ''
 
 
-def find_coordinate_columns(df):
+def find_coordinate_columns(df, require_metres=False):
+    """Return the X, Y, Z columns in metres. With require_metres, bare labels fail."""
     coord_columns = {}
     for axis in ('x', 'y', 'z'):
         matches = [
@@ -69,6 +70,11 @@ def find_coordinate_columns(df):
             )
         col = matches[0]
         unit = _extract_unit(col)
+        if require_metres and unit != 'm':
+            raise ValueError(
+                f"Coordinate column '{col}' has no '(m)' unit. "
+                f"Label ILS coordinates '{axis.upper()} (m)' in metres."
+            )
         if unit not in ('', 'm'):
             raise ValueError(
                 f"Coordinate column '{col}' has unit '{unit}'. "
@@ -80,15 +86,13 @@ def find_coordinate_columns(df):
 
 
 class MultiplierBepu:
-    def __init__(self, target_quantity, k_l0, s_2, ils_filepath, de_filepath, bepu_input_dict, save_to, model_error_on, disc_error_on, ils_norm=None, cov_form='mean'):
+    def __init__(self, target_quantity, k_l0, s_2, ils_filepath, de_filepath, bepu_input_dict, save_to, model_error_on, disc_error_on, domain_norm={}, cov_form='paciorek'):
         self.k_l0 = k_l0
         self.s_2 = s_2
-        # ils_norm: None keeps the length scale k_l0 * ILS; a dict
-        # {ils_ref, l_min_factor} normalizes it, see get_length_scale()
-        self.ils_norm = ils_norm
-        # cov_form: 'mean' (arithmetic mean of the pointwise length scales) or
-        # 'paciorek' (Paciorek-Schervish, positive semi-definite by construction)
-        assert cov_form in ('mean', 'paciorek'), f'Unknown cov_form: {cov_form}'
+        # Paciorek-Schervish is the only form here (positive semi-definite by
+        # construction). Fail on 'mean' instead of silently using another kernel.
+        if cov_form != 'paciorek':
+            raise ValueError(f"MITTP_UQ_5_Paciorek_NormL0 supports cov_form 'paciorek' only, got {cov_form!r}")
         self.cov_form = cov_form
         self.ils_filepath = Path(ils_filepath)
         if de_filepath:
@@ -113,37 +117,57 @@ class MultiplierBepu:
         self.ils_base, self.coord, self.coord_columns = self.init_ils()
         self.model_error_on = model_error_on
         self.disc_error_on = disc_error_on
-        if self.ils_norm is not None:
-            self.init_ils_norm()
+        self.init_domain_norm(domain_norm)
 
-    def init_ils_norm(self):
-        """Fix the normalization constants from the base ILS.
+    # Defaults of the domain normalization. Points with ILS >= eta * ILS_peak set
+    # the domain size l_dom, and L = k_l0 * l_dom / n_dom where ILS = ILS_peak.
+    DOMAIN_NORM = {'eta': 0.05, 'n_dom': 5.0}
 
-        ils_ref comes from ils_base, never from the per-sample total ILS, so the
-        discretization-error part of the ILS still changes the length scale.
+    def init_domain_norm(self, domain_norm):
+        """Fix the reference scales of the length scale from the base ILS.
+
+            l_max    = longest extent of the RF points (the length-scale cap)
+            ILS_peak = 99th percentile of the ILS over the points with ILS <= l_max
+            T        = { i : ILS_i >= eta * ILS_peak, ILS_i <= l_max }
+            l_dom    = longest bounding-box extent of T
+
+        ILS above l_max is not turbulent (e.g. solids sampled by the ILS table)
+        and is left out. l_dom ignores low-ILS padding of the domain and does
+        not depend on the RF point density. The scales come from ils_base, never
+        from the per-sample total ILS, so the discretization-error part of the
+        ILS still changes the length scale.
         """
-        norm = self.ils_norm
-        ils_ref = norm.get('ils_ref', 'median')
-        if ils_ref == 'median':
-            self.ils_ref = float(np.median(self.ils_base))
-        elif ils_ref == 'mean':
-            self.ils_ref = float(np.mean(self.ils_base))
-        else:
-            self.ils_ref = float(ils_ref)
-        assert self.ils_ref > 0, f'ils_ref must be positive, got {self.ils_ref}'
+        if not isinstance(domain_norm, dict) or set(domain_norm) - set(self.DOMAIN_NORM):
+            raise ValueError(f'domain_norm must be a mapping of eta and n_dom, got {domain_norm!r}. '
+                             f'MITTP_UQ_5_Paciorek_NormL0 always normalizes the length scale')
+        norm = self.DOMAIN_NORM | domain_norm
+        self.dom_eta, self.dom_n = float(norm['eta']), float(norm['n_dom'])
+        if not (0 < self.dom_eta <= 1 and 0 < self.dom_n < np.inf):
+            raise ValueError(f'domain_norm needs 0 < eta <= 1 and n_dom > 0, got {norm}')
 
-        # Nearest-neighbour spacing of the RF points, for the length-scale floor
-        self.l_min_factor = float(norm.get('l_min_factor', 0.0))
-        self.h = cKDTree(self.coord).query(self.coord, k=2)[0][:, 1]
-        logger.info(f'ILS normalization: ils_ref={self.ils_ref:.4e}, '
-                    f'l_min_factor={self.l_min_factor}')
-        return
+        self.l_max = float(np.ptp(self.coord, axis=0).max())
+        bounded = self.ils_base <= self.l_max
+        if not np.any(bounded & (self.ils_base > 0)):
+            raise ValueError(
+                f'No positive ILS at or below the domain extent {self.l_max:.3e} m in {self.ils_filepath} '
+                f'(max ILS {np.max(self.ils_base):.3e}); an ILS table exported right after clearing '
+                f'the solution history reads 0 everywhere')
+        self.ils_peak = float(np.percentile(self.ils_base[bounded], 99))
+        T = bounded & (self.ils_base >= self.dom_eta * self.ils_peak)
+        self.l_dom = float(np.ptp(self.coord[T], axis=0).max()) if self.ils_peak > 0 else 0.0
+        if self.l_dom <= 0:
+            raise ValueError(f'No domain size: fewer than 2 distinct points with ILS >= {self.dom_eta:g} * '
+                             f'ILS_peak ({self.ils_peak:.3e} m) in {self.ils_filepath}')
+        logger.info(f'Domain normalization: ILS_peak={self.ils_peak:.4e} m, l_dom={self.l_dom:.4e} m '
+                    f'({np.count_nonzero(T)}/{len(T)} points with ILS >= {self.dom_eta:g} ILS_peak, '
+                    f'{np.count_nonzero(~bounded)} above l_max), l_max={self.l_max:.4e} m, '
+                    f'n_dom={self.dom_n:g}; L = {self.k_l0 * self.l_dom / self.dom_n:.4e} m at ILS_peak')
 
     def init_ils(self) :
         # Read data
         logger.debug('Get ils: Reading data')
         ils_df = pd.read_csv(self.ils_filepath)
-        coord_columns = find_coordinate_columns(ils_df)
+        coord_columns = find_coordinate_columns(ils_df, require_metres=True)
         ils_df.sort_values(by=coord_columns, inplace=True, ignore_index=True)
         coord = ils_df[coord_columns].to_numpy()
         ils_base = ils_df[self.target_quantity].to_numpy()
@@ -196,7 +220,11 @@ class MultiplierBepu:
         return 
 
     def get_cov_matrix_v0(self):
-        """Original implementation, kept for reference and cross-checks.
+        """Original dense arithmetic-mean form, kept for cross-checks only.
+
+        Equals get_cov_matrix() when the length scale is uniform.
+
+        The diagonal is the Matern limit s_2, as in get_cov_matrix().
 
         Uses scipy.special.kn(1, x), the general integer-order routine,
         which is ~5x slower than the k1(x) specialization used by
@@ -219,7 +247,8 @@ class MultiplierBepu:
 
         C = np.zeros((n, n))
         C = self.s_2/ g * np.sqrt(2) * r_l0 * scipy.special.kn(1, np.sqrt(2) * r_l0)
-        c = self.s_2 / g* np.sqrt(2)
+        # Pure Matern: u K1(u) -> 1 as r -> 0, so C(0) = s_2 (no nugget)
+        c = self.s_2 / g
         np.fill_diagonal(C, c)
         np.savetxt(self.filepaths['cov_matrix'], C, delimiter=",")
         return C
@@ -234,49 +263,33 @@ class MultiplierBepu:
     def get_length_scale(self, ils):
         """Pointwise length scale L_i entering the covariance (u = 2 sqrt(2) r / L).
 
-        Without ils_norm, L_i = k_l0 * ILS_i, as in v0. With ils_norm the ILS
-        only sets the spatial shape and k_l0 sets the size:
+        The domain sets the size of L and the ILS its spatial shape:
 
-            L_i = k_l0 * ILS_i / ils_ref
+            L_i = k_l0 * (l_dom / n_dom) * ILS_i / ILS_peak,   capped at l_max
 
-        so k_l0 is a length in meters (L = k_l0 where ILS = ils_ref). L_i is
-        then floored at l_min_factor * (nearest-neighbour spacing at i), so
-        low-ILS regions (near walls) do not fall below the point spacing and
-        turn into uncorrelated noise.
+        k_l0 is therefore dimensionless. Past l_max the field is fully
+        correlated anyway, and the Paciorek prefactor would otherwise
+        decorrelate regions whose L differ by decades.
         """
-        if self.ils_norm is None:
-            return self.k_l0 * ils
-
-        L = self.k_l0 * ils / self.ils_ref
-        if self.l_min_factor > 0:
-            L_min = self.l_min_factor * self.h
-            n_floored = int(np.count_nonzero(L < L_min))
-            L = np.maximum(L, L_min)
-            logger.info(f'Length scale floor applied at {n_floored}/{len(L)} points')
+        L = self.k_l0 * (self.l_dom / self.dom_n) * ils / self.ils_peak
+        n_capped = int(np.count_nonzero(L > self.l_max))
+        L = np.minimum(L, self.l_max)
         q = np.percentile(L, [0, 50, 100])
-        logger.info(f'Length scale L (m): min {q[0]:.3e}, median {q[1]:.3e}, max {q[2]:.3e}')
+        logger.info(f'Length scale L (m): min {q[0]:.3e}, median {q[1]:.3e}, max {q[2]:.3e}; '
+                    f'capped at l_max at {n_capped}/{len(L)} points')
         return L
 
     def get_cov_matrix(self):
-        """Matern nu=1 covariance with a pointwise-varying length scale.
-
-        With cov_form='mean' this agrees with get_cov_matrix_v0() to ~6e-16
-        absolute (eigenvalues to ~3e-14), but evaluates the Bessel function
-        only where it is not numerically zero. On this case's data the
-        correlation length is far below the point spacing, so ~0.1% of the
-        n x n entries survive the cutoff and the build is ~8-11x faster than
-        the dense kn(1, .) form.
-
-        Averaging L_i and L_j arithmetically does not give a valid covariance
-        when L varies in space: with a sharp near-wall drop in ILS the matrix
-        has large negative eigenvalues, which get_kle() then clips. The
-        Paciorek-Schervish form (cov_form='paciorek', d=3),
+        """Paciorek-Schervish Matern nu=1 covariance, pointwise length scale L (d=3).
 
             L_ij^2 = (L_i^2 + L_j^2) / 2
             C_ij   = (L_i L_j / L_ij^2)^(3/2) * s_2/g * u K1(u),  u = 2 sqrt(2) r / L_ij
 
-        is positive semi-definite for any L field and equals 'mean' when L is
-        uniform.
+        Positive semi-definite for any L field, unlike the arithmetic mean
+        (L_i + L_j) / 2 of MITTP_UQ_3_pure_matern_unitVariance. The two are equal
+        when L is uniform. The diagonal is the zero-distance limit C(0) = s_2
+        (no nugget). The Bessel function is evaluated only where it is not
+        numerically zero.
         """
         logger.debug('Covariance matrix not found. Running process_cov_matrix')
         ils = self.ils_me + self.ils_de + self.ils_ie
@@ -284,25 +297,20 @@ class MultiplierBepu:
         L = self.get_length_scale(ils)
 
         r = distance_matrix(coord, coord, p=2)
-        # avoid division by zero: same floor as v0, 1E-9 on the averaged ILS
+        # avoid division by zero: same floor as v0, 1E-9 on the ILS
         L_floor = self.k_l0 * 1E-9
-        if self.cov_form == 'paciorek':
-            L_ij = np.add.outer(L**2, L**2)
-            L_ij /= 2
-            np.maximum(L_ij, L_floor**2, out=L_ij)
-            pre = np.multiply.outer(L, L)
-            pre /= L_ij
-            pre **= 1.5
-            np.sqrt(L_ij, out=L_ij)
-        else:
-            L_ij = np.add.outer(L, L)
-            L_ij /= 2
-            np.maximum(L_ij, L_floor, out=L_ij)
+        L_ij = np.add.outer(L**2, L**2)
+        L_ij /= 2
+        np.maximum(L_ij, L_floor**2, out=L_ij)
+        pre = np.multiply.outer(L, L)
+        pre /= L_ij
+        pre **= 1.5
+        np.sqrt(L_ij, out=L_ij)
 
         g = scipy.special.gamma(1)
 
         # The Bessel argument u = sqrt(2) * r_l0 equals the prefactor, so
-        # C = s_2/g * u * K1(u). Built in place to avoid n x n temporaries.
+        # C = pre * s_2/g * u * K1(u). Built in place to avoid n x n temporaries.
         u = r
         u /= L_ij
         u *= 2               # u is now r_l0
@@ -315,11 +323,11 @@ class MultiplierBepu:
         # fill_diagonal below, exactly as in v0.
         with np.errstate(invalid='ignore'):
             C[near] = (self.s_2 / g) * scipy.special.k1(u[near]) * u[near]
-        if self.cov_form == 'paciorek':
-            C[near] *= pre[near]
-            del pre
+        C[near] *= pre[near]
+        del pre
 
-        c = self.s_2 / g* np.sqrt(2)
+        # Pure Matern: u K1(u) -> 1 as r -> 0, so C(0) = s_2 (no nugget)
+        c = self.s_2 / g
         np.fill_diagonal(C, c)
         np.savetxt(self.filepaths['cov_matrix'], C, delimiter=",")
         return C
@@ -467,7 +475,8 @@ class MultiplierBepu:
         mu = np.zeros((n_modes,1))
         xi_coeffs = self.get_xi_coeffs(N_truncate)
         rf = mu + V[:, :N_truncate] @ (np.diag(np.sqrt(D[:N_truncate])) @xi_coeffs.reshape(-1, 1))
-        rf_lognormal = np.exp(np.sqrt(self.s_2)*rf)
+        # C already carries s_2, so rf has variance s_2: do not scale it again
+        rf_lognormal = np.exp(rf)
         logger.info('Finished generating random field using KLE')
 
         # Create data framew 
@@ -519,8 +528,10 @@ class MultiplierBepu:
 
 
 def write_rf_csv(df, filepath):
+    """Write X, Y, Z (m) and values; STAR-CCM+ reads units only from quoted headers."""
+    # find_coordinate_columns puts X, Y, Z first and accepts only metres.
     with open(filepath, 'w', newline='') as f:
-        header = [f'"{column}"' if column in df.columns[:3] else column for column in df.columns]
+        header = ['"X (m)"', '"Y (m)"', '"Z (m)"', *map(str, df.columns[3:])]
         f.write(','.join(header) + '\n')
         df.to_csv(f, index=False, header=False, quoting=csv.QUOTE_MINIMAL)
 
@@ -562,8 +573,8 @@ if __name__ == "__main__":
         bepu_input_dict=bepu_input_dict, 
         model_error_on = var_config['model_error_on'],
         disc_error_on = var_config['disc_error_on'],
-        ils_norm = var_config.get('ils_norm'),
-        cov_form = var_config.get('cov_form', 'mean'),
+        domain_norm = var_config.get('domain_norm', {}),
+        cov_form = var_config.get('cov_form', 'paciorek'),
         save_to='.')
 
     # m.get_cov_matrix()

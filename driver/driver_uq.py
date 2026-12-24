@@ -29,6 +29,14 @@ if __name__ == "__main__":
     CONFIG_PATH = sys.argv[1]
 
     config = read_config_from_yaml(CONFIG_PATH)
+    if config['rf'].get('ils_norm') is not None:
+        raise ValueError('MITTP_UQ_5_Paciorek_NormL0 replaces ils_norm with domain_norm')
+    stage = config.get("execution", {}).get("stop_after", "simulation")
+    if stage != "simulation":
+        from src.partial import run_partial
+        run_partial(config, CONFIG_PATH, stage)
+        sys.exit(0)
+
     SAMPLE_LIST = parse_sample_list(config['rf']['sample_list'])
     path_config = {
         'root':config['path']['root'],
@@ -66,8 +74,8 @@ if __name__ == "__main__":
         model_error_on = config['rf']['model_error_on'],
         disc_error_on = config['rf']['disc_error_on'],
         grf_script = config['rf'].get('grf_script', 'grf_remote.py'),
-        ils_norm = config['rf'].get('ils_norm'),
-        cov_form = config['rf'].get('cov_form', 'mean')
+        domain_norm = config['rf'].get('domain_norm', {}),
+        cov_form = config['rf'].get('cov_form', 'paciorek')
     )
     uq = UqDriver(
         path_config = path_config,

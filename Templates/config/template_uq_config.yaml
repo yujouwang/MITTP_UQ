@@ -31,9 +31,8 @@ rf:
   save_every_rf: False
   model_error_on: True
   disc_error_on: True
-  # Optional - omit both to keep the original behaviour (L = k_l0 * ILS, in m)
-  # cov_form: paciorek        # 'mean' (default) or 'paciorek' (always a valid covariance)
-  # ils_norm:                 # with this, k_l0 is a length (m): L = k_l0 * ILS / ils_ref
-  #   ils_ref: median         # 'median' (default), 'mean', or a number (m); from the base ILS
-  #   l_min_factor: 3         # floor L at this many nearest-neighbour spacings; 0 = off
+  cov_form: paciorek          # the only form in this framework
+  domain_norm:                # length scale L = k_l0 * l_dom / n_dom * ILS / ILS_peak, capped at the domain extent
+    eta: 0.05                 # l_dom spans the points with ILS >= eta * ILS_peak (99th percentile)
+    n_dom: 5                  # L = k_l0 * l_dom / n_dom where ILS = ILS_peak
 
