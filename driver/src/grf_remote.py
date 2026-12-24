@@ -23,7 +23,8 @@ def _extract_unit(column):
     return ''
 
 
-def find_coordinate_columns(df):
+def find_coordinate_columns(df, require_metres=False):
+    """Return the X, Y, Z columns in metres. With require_metres, bare labels fail."""
     coord_columns = {}
     for axis in ('x', 'y', 'z'):
         matches = [
@@ -39,6 +40,11 @@ def find_coordinate_columns(df):
             )
         col = matches[0]
         unit = _extract_unit(col)
+        if require_metres and unit != 'm':
+            raise ValueError(
+                f"Coordinate column '{col}' has no '(m)' unit. "
+                f"Label ILS coordinates '{axis.upper()} (m)' in metres."
+            )
         if unit not in ('', 'm'):
             raise ValueError(
                 f"Coordinate column '{col}' has unit '{unit}'. "
@@ -54,7 +60,8 @@ class MultiplierBepu:
         self.k_l0 = k_l0
         self.s_2 = s_2
         # ils_norm: None keeps the length scale k_l0 * ILS; a dict
-        # {ils_ref, l_min_factor} normalizes it, see get_length_scale()
+        # {ils_ref, l_min_factor} normalizes it (k_l0 then counts point
+        # spacings), see get_length_scale()
         self.ils_norm = ils_norm
         # cov_form: 'mean' (arithmetic mean of the pointwise length scales) or
         # 'paciorek' (Paciorek-Schervish, positive semi-definite by construction)
@@ -74,7 +81,7 @@ class MultiplierBepu:
             'cov_matrix': self.save_to/'cov_matrix.csv',
             'V': self.save_to/'V.csv',
             'D': self.save_to/'D.csv',
-            'modes': self.save_to/'modes'
+            'modes': self.save_to/'modes.csv'
         }
 
         self.ils_me = None
@@ -91,29 +98,51 @@ class MultiplierBepu:
 
         ils_ref comes from ils_base, never from the per-sample total ILS, so the
         discretization-error part of the ILS still changes the length scale.
+
+        'median' / 'mean' are taken over the turbulent points only (ILS above
+        TURBULENT_FRACTION of its 99th percentile). Laminar or stagnant points
+        carry ILS several decades below the turbulent ones; counted in, they
+        drag the median onto them and blow up ILS / ils_ref elsewhere. Points
+        whose ILS exceeds the largest extent of the RF points (l_max) are left
+        out first: no turbulent length scale is larger than the domain, and
+        such values come from regions without turbulence, e.g. solids sampled
+        by the ILS table (Tall3D), which would otherwise set the 99th
+        percentile and become the "turbulent" points.
         """
         norm = self.ils_norm
         ils_ref = norm.get('ils_ref', 'median')
+        # Largest extent of the RF points, the length-scale cap
+        self.l_max = float(np.ptp(self.coord, axis=0).max())
+        bounded = self.ils_base <= self.l_max
+        turbulent = bounded & (self.ils_base > self.TURBULENT_FRACTION * np.percentile(self.ils_base[bounded], 99))
+        assert np.any(turbulent), (
+            f'No turbulent ILS points in {self.ils_filepath} (max ILS {np.max(self.ils_base):.3e}); '
+            f'an ILS table exported right after clearing the solution history reads 0 everywhere')
         if ils_ref == 'median':
-            self.ils_ref = float(np.median(self.ils_base))
+            self.ils_ref = float(np.median(self.ils_base[turbulent]))
         elif ils_ref == 'mean':
-            self.ils_ref = float(np.mean(self.ils_base))
+            self.ils_ref = float(np.mean(self.ils_base[turbulent]))
         else:
             self.ils_ref = float(ils_ref)
         assert self.ils_ref > 0, f'ils_ref must be positive, got {self.ils_ref}'
 
-        # Nearest-neighbour spacing of the RF points, for the length-scale floor
+        # Nearest-neighbour spacing of the RF points: its median sets the unit
+        # of k_l0, its pointwise value the length-scale floor
         self.l_min_factor = float(norm.get('l_min_factor', 0.0))
         self.h = cKDTree(self.coord).query(self.coord, k=2)[0][:, 1]
-        logger.info(f'ILS normalization: ils_ref={self.ils_ref:.4e}, '
-                    f'l_min_factor={self.l_min_factor}')
+        self.h_ref = float(np.median(self.h))
+        logger.info(f'ILS normalization: ils_ref={self.ils_ref:.4e} '
+                    f'({np.count_nonzero(turbulent)}/{len(turbulent)} turbulent points, '
+                    f'{np.count_nonzero(~bounded)} above l_max), '
+                    f'h_ref={self.h_ref:.4e}, l_min_factor={self.l_min_factor}, '
+                    f'l_max={self.l_max:.4e}')
         return
 
     def init_ils(self) :
         # Read data
         logger.debug('Get ils: Reading data')
         ils_df = pd.read_csv(self.ils_filepath)
-        coord_columns = find_coordinate_columns(ils_df)
+        coord_columns = find_coordinate_columns(ils_df, require_metres=True)
         ils_df.sort_values(by=coord_columns, inplace=True, ignore_index=True)
         coord = ils_df[coord_columns].to_numpy()
         ils_base = ils_df[self.target_quantity].to_numpy()
@@ -166,7 +195,9 @@ class MultiplierBepu:
         return 
 
     def get_cov_matrix_v0(self):
-        """Original implementation, kept for reference and cross-checks.
+        """Original dense implementation, kept for reference and cross-checks.
+
+        The diagonal is the Matern limit s_2, as in get_cov_matrix().
 
         Uses scipy.special.kn(1, x), the general integer-order routine,
         which is ~5x slower than the k1(x) specialization used by
@@ -189,7 +220,8 @@ class MultiplierBepu:
 
         C = np.zeros((n, n))
         C = self.s_2/ g * np.sqrt(2) * r_l0 * scipy.special.kn(1, np.sqrt(2) * r_l0)
-        c = self.s_2 / g* np.sqrt(2)
+        # Pure Matern: u K1(u) -> 1 as r -> 0, so C(0) = s_2 (no nugget)
+        c = self.s_2 / g
         np.fill_diagonal(C, c)
         np.savetxt(self.filepaths['cov_matrix'], C, delimiter=",")
         return C
@@ -201,34 +233,51 @@ class MultiplierBepu:
     # independent of s_2 / k_l0, which scale diagonal and off-diagonal alike.
     BESSEL_CUTOFF = 40.0
 
+    # Points with ILS above this fraction of the 99th percentile count as
+    # turbulent when ils_ref is 'median' or 'mean'
+    TURBULENT_FRACTION = 1e-2
+
     def get_length_scale(self, ils):
         """Pointwise length scale L_i entering the covariance (u = 2 sqrt(2) r / L).
 
         Without ils_norm, L_i = k_l0 * ILS_i, as in v0. With ils_norm the ILS
         only sets the spatial shape and k_l0 sets the size:
 
-            L_i = k_l0 * ILS_i / ils_ref
+            L_i = k_l0 * h_ref * ILS_i / ils_ref
 
-        so k_l0 is a length in meters (L = k_l0 where ILS = ils_ref). L_i is
-        then floored at l_min_factor * (nearest-neighbour spacing at i), so
-        low-ILS regions (near walls) do not fall below the point spacing and
-        turn into uncorrelated noise.
+        so k_l0 is dimensionless: the number of point spacings (h_ref, the
+        median nearest-neighbour spacing) where ILS = ils_ref. The same k_l0
+        then gives the same resolution of the field on cases whose ILS and
+        point spacing differ by orders of magnitude. L_i is floored at
+        l_min_factor * (nearest-neighbour spacing at i), so low-ILS regions
+        (near walls) do not fall below the point spacing and turn into
+        uncorrelated noise, and capped at l_max (largest extent of the
+        points): past it the field is fully correlated anyway, and the
+        Paciorek prefactor would otherwise decorrelate regions whose L
+        differ by decades.
         """
         if self.ils_norm is None:
             return self.k_l0 * ils
 
-        L = self.k_l0 * ils / self.ils_ref
+        L = self.k_l0 * self.h_ref * ils / self.ils_ref
         if self.l_min_factor > 0:
             L_min = self.l_min_factor * self.h
             n_floored = int(np.count_nonzero(L < L_min))
             L = np.maximum(L, L_min)
             logger.info(f'Length scale floor applied at {n_floored}/{len(L)} points')
+        n_capped = int(np.count_nonzero(L > self.l_max))
+        L = np.minimum(L, self.l_max)
+        logger.info(f'Length scale cap applied at {n_capped}/{len(L)} points')
         q = np.percentile(L, [0, 50, 100])
         logger.info(f'Length scale L (m): min {q[0]:.3e}, median {q[1]:.3e}, max {q[2]:.3e}')
         return L
 
     def get_cov_matrix(self):
-        """Matern nu=1 covariance with a pointwise-varying length scale.
+        """Pure Matern nu=1 covariance with a pointwise-varying length scale.
+
+        The diagonal is the zero-distance limit C(0) = s_2. MITTP_UQ sets it to
+        sqrt(2) * s_2, which adds a nugget (sqrt(2) - 1) * s_2 * I. Off-diagonal
+        entries are the same in both.
 
         With cov_form='mean' this agrees with get_cov_matrix_v0() to ~6e-16
         absolute (eigenvalues to ~3e-14), but evaluates the Bessel function
@@ -289,7 +338,8 @@ class MultiplierBepu:
             C[near] *= pre[near]
             del pre
 
-        c = self.s_2 / g* np.sqrt(2)
+        # Pure Matern: u K1(u) -> 1 as r -> 0, so C(0) = s_2 (no nugget)
+        c = self.s_2 / g
         np.fill_diagonal(C, c)
         np.savetxt(self.filepaths['cov_matrix'], C, delimiter=",")
         return C
@@ -303,24 +353,13 @@ class MultiplierBepu:
         return np.array([float(self.bepu_input_dict[f'XI_{i}']) for i in range(n_truncate)])  # minus DEVAR
 
     
-    def get_kle(self, N_truncate):
-        logger.info(f'Get KLE')
-
-        # update ils
+    def eigendecomposition(self, mode_count=20):
+        """Save the complete spectrum and return the sampling eigenpairs."""
         self.compute_ils_me()
-        de_rv = self.get_de_rv()
-        self.compute_ils_de(rv=de_rv)
+        self.compute_ils_de(rv=self.get_de_rv() if self.disc_error_on else None)
         self.compute_ils_ie()
-
-        # Compute the grf 
         C = self.get_cov_matrix()
-        n_modes = len(C)
-        # C is symmetric positive semi-definite by construction, so its SVD
-        # and its eigendecomposition coincide. eigh exploits that symmetry:
-        # ~2x faster than svd at n ~ 1e4, with eigenvalues and modes matching
-        # to ~1e-8 and the covariance V @ diag(D) @ V.T reproduced exactly.
-        # eigh returns ascending eigenvalues, so flip to the descending order
-        # that svd returned and that the KLE truncation below assumes.
+        # Keep signed eigenvalues in descending order, even for indefinite C.
         w, Q = np.linalg.eigh(C)
         order = np.argsort(w)[::-1]
         D = w[order]
@@ -332,6 +371,7 @@ class MultiplierBepu:
         # A large negative minimum means C itself is not a valid covariance.
         logger.info(f'Smallest eigenvalue before clipping: {D[-1]:.3e} '
                     f'(largest {D[0]:.3e})')
+        np.savetxt(self.save_to / "D_raw.csv", D, delimiter=",")
         np.maximum(D, 0.0, out=D)
 
         # Eigenvector signs are arbitrary (they were with svd too). Pin them
@@ -342,46 +382,28 @@ class MultiplierBepu:
         signs[signs == 0] = 1.0
         V *= signs
 
-        # Compose rf
-        mu = np.zeros((n_modes,1))
-        xi_coeffs = self.get_xi_coeffs(N_truncate)
-        rf = mu + V[:, :N_truncate] @ (np.diag(np.sqrt(D[:N_truncate])) @xi_coeffs.reshape(-1, 1))
-        rf_lognormal = np.exp(np.sqrt(self.s_2)*rf)
-        logger.info('Finished generating random field using KLE')
-
-        # Create data framew 
-        coord = self.coord
-        # Save V and D
-        np.savetxt(self.filepaths['V'], V, delimiter=",")
-        np.savetxt(self.filepaths['D'], D, delimiter=",")
-
-        # Create a folder, parse the modes V and save them as csv files for visualization
-        modes_folder = self.filepaths['modes']
-        modes_folder.mkdir(parents=True, exist_ok=True)
-        for i in range(20): 
-            mode_i = V[:, i]
-
-            df_mode = pd.DataFrame(
-                np.concatenate([coord, mode_i.reshape(-1, 1)], axis=1),
-                columns=[*self.coord_columns, "mode"]
+        np.savetxt(self.filepaths["V"], V, delimiter=",")
+        np.savetxt(self.filepaths["D"], D, delimiter=",")
+        if mode_count:
+            count = min(mode_count, V.shape[1])
+            table = pd.DataFrame(
+                np.column_stack((self.coord, V[:, :count])),
+                columns=[*self.coord_columns, *(f"mode_{i}" for i in range(count))],
             )
+            write_rf_csv(table, self.filepaths["modes"])
+        return D, V
 
-            out_file = modes_folder / f"mode_{i}.csv"
-
-            with open(out_file, "w") as f:
-                f.write('"X (m)","Y (m)","Z (m)",mode\n')
-
-            df_mode.to_csv(
-                out_file,
-                mode="a",
-                index=False,
-                header=False
-            )
-
-
-        # df 
-        df = pd.DataFrame(np.concatenate([coord, rf_lognormal], axis=1), columns=[*self.coord_columns, 'phi'])
-        return df
+    def get_kle(self, N_truncate):
+        """Generate a field with the same clipped spectrum as a full run."""
+        if not 1 <= N_truncate <= len(self.coord):
+            raise ValueError("n_trunc must be between 1 and the number of ILS points")
+        D, V = self.eigendecomposition()
+        xi = self.get_xi_coeffs(N_truncate)
+        rf = V[:, :N_truncate] @ (np.sqrt(D[:N_truncate]) * xi)
+        result = pd.DataFrame(self.coord, columns=self.coord_columns)
+        # C already carries s_2, so rf has variance s_2: do not scale it again
+        result["phi"] = np.exp(rf)
+        return result
 
     def df(self, N_trunc):
         # read data
@@ -398,8 +420,10 @@ class MultiplierBepu:
 
 
 def write_rf_csv(df, filepath):
+    """Write X, Y, Z (m) and values; STAR-CCM+ reads units only from quoted headers."""
+    # find_coordinate_columns puts X, Y, Z first and accepts only metres.
     with open(filepath, 'w', newline='') as f:
-        header = [f'"{column}"' if column in df.columns[:3] else column for column in df.columns]
+        header = ['"X (m)"', '"Y (m)"', '"Z (m)"', *map(str, df.columns[3:])]
         f.write(','.join(header) + '\n')
         df.to_csv(f, index=False, header=False, quoting=csv.QUOTE_MINIMAL)
 

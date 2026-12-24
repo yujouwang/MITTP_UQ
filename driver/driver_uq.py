@@ -29,6 +29,12 @@ if __name__ == "__main__":
     CONFIG_PATH = sys.argv[1]
 
     config = read_config_from_yaml(CONFIG_PATH)
+    stage = config.get("execution", {}).get("stop_after", "simulation")
+    if stage != "simulation":
+        from src.partial import run_partial
+        run_partial(config, CONFIG_PATH, stage)
+        sys.exit(0)
+
     SAMPLE_LIST = parse_sample_list(config['rf']['sample_list'])
     path_config = {
         'root':config['path']['root'],
